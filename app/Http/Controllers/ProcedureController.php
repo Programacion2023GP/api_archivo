@@ -10,6 +10,7 @@ use App\Models\ProceduresCreatedAt;
 use App\Models\SignaturesProcedure;
 use App\Models\SignedByProcedure;
 use App\Models\Status;
+use App\Support\LotSigners;
 use Carbon\Carbon;
 use Exception;
 use Illuminate\Http\Request;
@@ -42,8 +43,8 @@ class ProcedureController extends Controller
             $userRole = strtolower(trim(Auth::user()->role));
 
             // Filtros por rol (sin cambios)
-            if ($userRole == 'administrativo') {
-                // administrador ve todos
+            if ($userRole == 'administrativo' || $userRole == 'concentracion') {
+                // administrador y responsable de concentración ven todos (este último se filtra más abajo)
             } else if ($userRole == 'director') {
                 $directorDept = Departament::with('childrenRecursive')
                     ->find(Auth::user()->departament_id);
@@ -62,8 +63,7 @@ class ProcedureController extends Controller
 
             // Para cada procedimiento, construir la cadena completa
             $procedures->each(function ($procedure) use ($status) {
-                // 1. Obtener firmantes requeridos desde el procedimiento almacenado
-                $requiredSigners = $this->getRequiredSigners($procedure->departament_id);
+                // 1. (los firmantes requeridos se leen del propio lote, más abajo)
 
                 // 2. Obtener firmas ya realizadas de TODOS los trámites del grupo
                 //    (signatures_procedure usa el id de cada trámite individual,
@@ -72,10 +72,24 @@ class ProcedureController extends Controller
                     ->whereRaw('DATE(created_at) = ?', [Carbon::parse($procedure->order_date)->format('Y-m-d')])
                     ->pluck('id');
 
+                // Firmantes requeridos = los guardados en el lote al capturarlo (no la cadena vigente)
+                $requiredSigners = LotSigners::forLot((int) $procedure->departament_id, $individualIds)
+                    ->map(fn($s) => (array) $s)
+                    ->values()
+                    ->all();
+
                 $signed = SignaturesProcedure::whereIn('procedure_id', $individualIds)
                     ->where('signedBy', 1)
                     ->get()
                     ->keyBy('user_id'); // índice por user_id
+
+                // La vista muestra el nombre del último firmante; cuando el lote ya está
+                // firmado/en transferencia/transferido (5, 6, 7, 8) se muestra el estatus real.
+                $lotStatusId = (int) Procedure::whereIn('id', $individualIds)->min('statu_id');
+                $procedure->lot_status_id = $lotStatusId;
+                if ($lotStatusId >= 5) {
+                    $procedure->status = $status->firstWhere('id', $lotStatusId)->name ?? $procedure->status;
+                }
 
                 // 3. Construir la cadena combinada
                 $chain = [];
@@ -110,8 +124,26 @@ class ProcedureController extends Controller
                     ];
                 }
 
+                // 5. Pasos posteriores a las firmas: firmado -> en transferencia -> transferido
+                foreach ($status->whereIn('id', [5, 6, 7, 8])->sortBy('id') as $item) {
+                    $chain[] = [
+                        'procedure_id' => 0,
+                        'name' => strtoupper($item->name),
+                        'active' => $item->active ?? 0,
+                        // el último paso (8) queda completado al llegar a él
+                        'status' => ($lotStatusId > $item->id || ((int) $item->id === 8 && $lotStatusId >= 8)) ? 'completado' : 'pendiente',
+                        'position' => $item->id,
+                        'type' => 'base'
+                    ];
+                }
+
                 $procedure->authorization_chain = $chain;
             });
+
+            // El responsable de concentración solo ve lotes ya transferidos (7) o recibidos (8)
+            if ($userRole == 'concentracion') {
+                $procedures = $procedures->filter(fn($p) => ($p->lot_status_id ?? 0) >= 7)->values();
+            }
 
             return ApiResponse::success($procedures, 'Procesos obtenidos correctamente');
         } catch (Exception $e) {
@@ -207,11 +239,25 @@ class ProcedureController extends Controller
                     'errorFieldsKey'            => $item['errorFieldsKey']            ?? null,
                 ];
 
+                // Al marcar como revisado (3) queda registrado quién lo revisó
+                if ((int) $data['statu_id'] === 3) {
+                    $canReview = DB::table('user_permissions')
+                        ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
+                        ->where('user_permissions.user_id', Auth::user()->id)
+                        ->where('permissions.name', 'revisar')
+                        ->exists();
+                    if (!$canReview) {
+                        return ApiResponse::error('No tiene permiso para revisar trámites', 403);
+                    }
+                    $data['reviewed_by'] = Auth::user()->id;
+                    $data['reviewed_at'] = now();
+                }
+
                 if (isset($item['id']) && !empty($item['id'])) {
                     $procedure = Procedure::find($item['id']);
                     if ($procedure) {
                         // Bloquear ediciones sobre trámites ya revisados (rechazados sí se pueden corregir)
-                        if ((int) $procedure->statu_id === 3) {
+                        if (in_array((int) $procedure->statu_id, [3, 5, 6, 7, 8], true)) {
                             continue;
                         }
                         unset($data['user_id']);
@@ -255,10 +301,19 @@ class ProcedureController extends Controller
                 $procedures[] = $procedure;
 
                 foreach ($chain as $chainItem) {
-                    SignaturesProcedure::create([
+                    if (is_null($chainItem->user_id)) {
+                        continue; // departamento de la cadena sin director: no hay quién firme
+                    }
+                    $signatureData = [
                         'procedure_id' => $procedure->id,
                         'user_id'      => $chainItem->user_id,
-                    ]);
+                    ];
+                    // La foto del firmante (departamento y orden) solo si ya existe la migración
+                    if (LotSigners::frozenColumnsExist()) {
+                        $signatureData['departament_id'] = $chainItem->department_id;
+                        $signatureData['level'] = $chainItem->level;
+                    }
+                    SignaturesProcedure::create($signatureData);
                 }
             }
 
@@ -421,7 +476,7 @@ class ProcedureController extends Controller
                 ->whereDate('procedures.created_at', $date)
                 ->orderBy('procedures.id');
 
-            $deptFilter = in_array(strtolower($user->role), ['administrativo', 'director'])
+            $deptFilter = in_array(strtolower($user->role), ['administrativo', 'director', 'concentracion'])
                 ? $departament_id
                 : $user->departament_id;
 
@@ -471,15 +526,20 @@ class ProcedureController extends Controller
         try {
             // Revisar (3) y rechazar (4) son parte del paso de revisión:
             // solo quien tiene el permiso "revisar" (o un administrativo) puede hacerlo.
+            // Firmado (5), en transferencia (6) y transferido (7) los asigna solo el sistema
+            if ((int) $request->status >= 5) {
+                return ApiResponse::error('Ese estatus no se puede asignar manualmente', 422);
+            }
+
             if (in_array((int) $request->status, [3, 4], true)) {
-                $userRole = strtolower(trim(Auth::user()->role));
                 $hasReviewPermission = DB::table('user_permissions')
                     ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
                     ->where('user_permissions.user_id', Auth::user()->id)
                     ->where('permissions.name', 'revisar')
                     ->exists();
 
-                if ($userRole !== 'administrativo' && !$hasReviewPermission) {
+                // Revisar depende solo del permiso "revisar" (el rol administrativo ya no lo da por sí solo)
+                if (!$hasReviewPermission) {
                     return ApiResponse::error('No tiene permiso para revisar trámites', 403);
                 }
             }
@@ -490,6 +550,7 @@ class ProcedureController extends Controller
 
             if ($request->status == 3) {
                 $updateData['reviewed_by'] = Auth::user()->id;
+                $updateData['reviewed_at'] = now();
             }
 
             $procedure = Procedure::whereRaw('DATE(created_at) = ?', [
@@ -497,6 +558,19 @@ class ProcedureController extends Controller
             ])
                 ->where('departament_id', $request->departament_id)
                 ->update($updateData);
+
+            // Si el lote no tiene firmas que esperar (departamento sin directores en su cadena),
+            // al quedar revisado (3) pasa directo a firmado (5) para poder continuar a Transferencia.
+            if ((int) $request->status === 3) {
+                $lotIds = Procedure::whereRaw('DATE(created_at) = ?', [
+                    Carbon::parse($request->startDate)->format('Y-m-d')
+                ])->where('departament_id', $request->departament_id)->pluck('id');
+
+                if ($lotIds->isNotEmpty() && !SignaturesProcedure::whereIn('procedure_id', $lotIds)->exists()) {
+                    Procedure::whereIn('id', $lotIds)->update(['statu_id' => 5]);
+                }
+            }
+
             return ApiResponse::success($procedure, 'Procesos actualizados correctamente');
         } catch (Exception $e) {
             return ApiResponse::error('ocurrio un error', 500);

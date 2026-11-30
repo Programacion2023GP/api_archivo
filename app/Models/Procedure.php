@@ -20,6 +20,7 @@ class Procedure extends Model
         // 'fileNumber',
         // 'archiveCode',
         'reviewed_by',
+        'reviewed_at',
         'user_id',
         'departament_id',
         'startDate',

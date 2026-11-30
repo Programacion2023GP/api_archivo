@@ -10,6 +10,8 @@ class SignaturesProcedure extends Model
     protected $fillable = [
         'signedBy',
         'user_id',
+        'departament_id',
+        'level',
         'procedure_id'
 
     ];

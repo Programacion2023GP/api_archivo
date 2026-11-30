@@ -100,6 +100,16 @@ class UserController extends Controller
                 ->where('permissions.name', 'sistemas')
                 ->exists();
 
+            // Un usuario de Sistemas solo lo puede modificar otro usuario de Sistemas
+            if ($isUpdate && !$authHasSistemasPermission && DB::table('user_permissions')
+                ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
+                ->where('user_permissions.user_id', $user->id)
+                ->where('permissions.name', 'sistemas')
+                ->exists()) {
+                DB::rollBack();
+                return ApiResponse::error('No tiene permiso para modificar a un usuario de Sistemas', 403);
+            }
+
             if ($newRole === 'administrativo' && $oldRole !== 'administrativo' && !$authHasSistemasPermission) {
                 DB::rollBack();
                 return ApiResponse::error('No tiene permiso para asignar el rol Administrativo', 403);
@@ -109,8 +119,10 @@ class UserController extends Controller
                 $rawPassword = $request->payroll;
                 $user->password = Hash::make($rawPassword);
                 if ($newRole === 'director') {
-                    if (User::where('departament_id', $request->departament_id)->where('role', 'Director')->first()) {
-                        return ApiResponse::error('Ya existe un director en el departamento', 404);
+                    // Solo cuenta el director ACTIVO: los anteriores (inactivos) quedan como historial
+                    if (User::where('departament_id', $request->departament_id)->where('role', 'Director')->where('active', 1)->first()) {
+                        DB::rollBack();
+                        return ApiResponse::error('Ya existe un director activo en el departamento. Desactívalo primero para registrar al nuevo.', 404);
                     }
                 }
             }
@@ -123,6 +135,7 @@ class UserController extends Controller
             $user->active = 1;
 
             $user->save();
+            \App\Support\DirectorHistory::sync((int) $user->id);
 
             // ── Auto-autorizar / desautorizar departamento ──
             if ($isUpdate) {
@@ -220,8 +233,10 @@ class UserController extends Controller
         $user = User::where('payroll', $request->payroll)->first();
 
         if (!$user || !Hash::check($request->password, $user->password)) {
+            \App\Support\AccessLog::record($request, 'login_failed', $user?->id, $request->payroll, !$user ? 'Nómina no registrada' : 'Contraseña incorrecta');
             return ApiResponse::error('Credenciales incorrectas', 401);
         }
+        \App\Support\AccessLog::record($request, 'login_success', $user->id, $request->payroll);
         $permisos = DB::table('user_permissions')
             ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
             ->where('user_permissions.user_id', $user->id)
@@ -241,6 +256,7 @@ class UserController extends Controller
      */
     public function logout(Request $request)
     {
+        \App\Support\AccessLog::record($request, 'logout', $request->user()->id, $request->user()->payroll);
         $request->user()->currentAccessToken()->delete();
 
         return ApiResponse::success(null, 'Logout exitoso');
@@ -262,10 +278,15 @@ class UserController extends Controller
                         'departaments.name as departament'
                     );
 
-                // Sin el permiso "sistemas" no se ve ningún Enlace con rol Administrativo,
-                // ni siquiera el propio registro.
+                // Sin el permiso "sistemas" no se ven los usuarios de Sistemas (los que tienen ese permiso).
+                // Los administrativos normales (administradores de usuarios) sí se ven y se gestionan.
                 if (!$hasSistemasPermission) {
-                    $query->whereRaw('LOWER(users.role) != ?', ['administrativo']);
+                    $query->whereNotIn('users.id', function ($q) {
+                        $q->select('user_permissions.user_id')
+                            ->from('user_permissions')
+                            ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
+                            ->where('permissions.name', 'sistemas');
+                    });
                 }
 
                 $users = $query
@@ -308,8 +329,24 @@ class UserController extends Controller
                 return ApiResponse::error('Enlace no encontrado', 404);
             }
 
-            $technical->update(['active' => DB::raw('NOT active')]);;
+            // Un usuario de Sistemas solo lo puede activar/desactivar otro usuario de Sistemas
+            $sistemasId = DB::table('permissions')->where('name', 'sistemas')->value('id');
+            $authIsSistemas = $sistemasId && DB::table('user_permissions')->where('user_id', Auth::user()->id)->where('permission_id', $sistemasId)->exists();
+            $targetIsSistemas = $sistemasId && DB::table('user_permissions')->where('user_id', $technical->id)->where('permission_id', $sistemasId)->exists();
+            if ($targetIsSistemas && !$authIsSistemas) {
+                return ApiResponse::error('No tiene permiso para modificar a un usuario de Sistemas', 403);
+            }
+
+            // No reactivar a un director si el departamento ya tiene otro director activo
+            if (!$technical->active && strtolower($technical->role) === 'director' && $technical->departament_id
+                && User::where('departament_id', $technical->departament_id)->where('role', 'director')
+                    ->where('active', 1)->where('id', '!=', $technical->id)->exists()) {
+                return ApiResponse::error('El departamento ya tiene un director activo; desactívalo antes de reactivar a este.', 422);
+            }
+
+            $technical->update(['active' => DB::raw('NOT active')]);
             $technical->refresh();
+            \App\Support\DirectorHistory::sync((int) $technical->id);
 
             // Auto-desautorizar departamento cuando se desactiva un director
             if (strtolower($technical->role) === 'director' && !$technical->active && $technical->departament_id) {

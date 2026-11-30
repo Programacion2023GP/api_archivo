@@ -1,9 +1,14 @@
-USE archivo;
+<?php
 
-DROP PROCEDURE IF EXISTS sp_authorization_chain;
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\DB;
 
-DELIMITER $$
-
+return new class extends Migration
+{
+    public function up(): void
+    {
+        DB::statement('DROP PROCEDURE IF EXISTS sp_authorization_chain');
+        DB::unprepared(<<<'SQL'
 CREATE PROCEDURE sp_authorization_chain(IN dept_id INT)
 BEGIN
     WITH RECURSIVE auth_path AS (
@@ -17,7 +22,7 @@ BEGIN
             0 as nivel,
             CAST(d.id AS CHAR(1000)) as path
         FROM departaments d
-        LEFT JOIN users u ON d.id = u.departament_id AND u.role = 'director'
+        LEFT JOIN users u ON d.id = u.departament_id AND u.role = 'director' AND u.active = 1
         WHERE d.id = dept_id 
         
         UNION ALL
@@ -33,7 +38,7 @@ BEGIN
             CONCAT(ap.path, ' <- ', p.id)
         FROM auth_path ap
         INNER JOIN departaments p ON ap.departament_id = p.id
-        LEFT JOIN users pu ON p.id = pu.departament_id AND pu.role = 'director'
+        LEFT JOIN users pu ON p.id = pu.departament_id AND pu.role = 'director' AND pu.active = 1
         WHERE p.authorized = 1
     )
     SELECT 
@@ -50,6 +55,12 @@ BEGIN
     FROM auth_path
     WHERE authorized = 1
     ORDER BY nivel asc;
-END$$
+END
+SQL);
+    }
 
-DELIMITER ;
+    public function down(): void
+    {
+        // Se conserva la versión nueva; la anterior no filtraba por active.
+    }
+};

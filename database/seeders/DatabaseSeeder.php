@@ -49,6 +49,8 @@ class DatabaseSeeder extends Seeder
             ['name' => 'Enlaces_subirfirmas', 'active' => true],
             ['name' => 'revisar', 'active' => true],
             ['name' => 'sistemas', 'active' => true],
+            ['name' => 'transferencia_gestionar', 'active' => true],
+            ['name' => 'cambiar_estatus', 'active' => true],
 
 
         ];
@@ -68,6 +70,10 @@ class DatabaseSeeder extends Seeder
             
             // ['name' => 'finalizado', 'active' => true],
             ['name' => 'rechazado', 'active' => true],
+            ['name' => 'firmado', 'active' => true],
+            ['name' => 'en transferencia', 'active' => true],
+            ['name' => 'transferido', 'active' => true],
+            ['name' => 'concentrado', 'active' => true],
         ];
 
         foreach ($status as $statu) {

@@ -1,2 +1,0 @@
-USE archivo;
-DESCRIBE users;
