@@ -43,8 +43,15 @@ class ProcedureController extends Controller
             $userRole = strtolower(trim(Auth::user()->role));
 
             // Filtros por rol (sin cambios)
-            if ($userRole == 'administrativo' || $userRole == 'concentracion') {
-                // administrador y responsable de concentración ven todos (este último se filtra más abajo)
+            // Permiso "ver_todos_tramites": ve los lotes de todos los departamentos
+            $verTodos = DB::table('user_permissions')
+                ->join('permissions', 'permissions.id', '=', 'user_permissions.permission_id')
+                ->where('user_permissions.user_id', Auth::user()->id)
+                ->where('permissions.name', 'ver_todos_tramites')
+                ->exists();
+
+            if ($verTodos || $userRole == 'administrativo' || $userRole == 'concentracion'  || $userRole == 'sistemas') {
+                // administrador, responsable de concentración y quien tenga el permiso ven todos (concentración se filtra más abajo)
             } else if ($userRole == 'director') {
                 $directorDept = Departament::with('childrenRecursive')
                     ->find(Auth::user()->departament_id);
